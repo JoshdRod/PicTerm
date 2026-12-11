@@ -7,3 +7,5 @@ coverage.out
 .ssh/
 id_ed25519
 id_ed25519.pub
+/picdraw
+picterm-*.txt

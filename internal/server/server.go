@@ -252,9 +252,13 @@ func (s *Server) handleSession(sess ssh.Session) {
 		Width:         width,
 		Height:        height,
 		MaxTextLength: s.cfg.MaxTextLength,
+
+		MaxCanvasWidth:  s.cfg.MaxCanvasWidth,
+		MaxCanvasHeight: s.cfg.MaxCanvasHeight,
 	})
 
-	opts := append(wishbt.MakeOptions(sess), tea.WithAltScreen())
+	// Mouse cell-motion reporting drives the drawpad (drag to draw).
+	opts := append(wishbt.MakeOptions(sess), tea.WithAltScreen(), tea.WithMouseCellMotion())
 	program := tea.NewProgram(model, opts...)
 
 	ctx, cancel := context.WithCancel(sess.Context())
