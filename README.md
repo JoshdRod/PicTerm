@@ -58,7 +58,7 @@ All options are configured via CLI flags (run `./picterm --help` for full usage)
 
 ## Drawing controls
 
-In chat, `Ctrl+D` swaps the text input for the drawpad; `Enter` sends the drawing (cropped to what you drew) and `Esc` returns to chat. A sent drawing can be brought back with `u`.
+Scroll the chat with `PgUp`/`PgDn`, `↑`/`↓` or the mouse wheel. In chat, `Ctrl+D` swaps the text input for the drawpad; `Enter` sends the drawing (cropped to what you drew) and `Esc` returns to chat. A sent drawing can be brought back with `u`.
 
 | Input | Action |
 |---|---|
