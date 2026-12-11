@@ -1,63 +1,94 @@
 package hub
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/time/rate"
+
+	"github.com/JoshdRod/PicTerm/internal/config"
 )
 
-// Options configures the in-memory Hub.
-type Options struct {
-	MaxClients      int
-	ClientQueueSize int
-	RateLimitPerSec float64
-	RateLimitBurst  int
-	Limits          PayloadLimits
-	Clock           func() time.Time
-	OnEvict         func(clientName string)
+// Sentinel errors returned by Hub operations.
+var (
+	ErrHubClosed      = errors.New("hub is closed")
+	ErrRoomFull       = errors.New("room is at capacity")
+	ErrNotJoined      = errors.New("client is not joined to hub")
+	ErrEmptyPayload   = errors.New("message must contain text or a canvas")
+	ErrTextTooLong    = errors.New("message text exceeds maximum length")
+	ErrCanvasInvalid  = errors.New("canvas dimensions or format are invalid")
+	ErrCanvasTooLarge = errors.New("canvas exceeds maximum bounds")
+	ErrRateLimited    = errors.New("rate limit exceeded")
+)
+
+const (
+	maxHandleLength       = 24
+	maxCanvasFormatLength = 32
+	defaultGuestHandle    = "guest"
+)
+
+// EventKind identifies the type of live event emitted by the Hub.
+type EventKind uint8
+
+const (
+	EventJoin EventKind = iota + 1
+	EventLeave
+	EventMessage
+)
+
+// Event is pushed to connected clients over their outbound channel.
+type Event struct {
+	Kind      EventKind
+	Timestamp time.Time
+	User      string
+	Message   *Message
+	Users     []string // Sorted snapshot of currently connected handles on Join/Leave.
 }
 
-// Stats exposes point-in-time metrics about the Hub.
-type Stats struct {
-	ConnectedClients int
-	TotalMessages    uint64
+// Canvas carries an extensible terminal drawing payload.
+type Canvas struct {
+	Width  int
+	Height int
+	Format string // Optional encoding tag, e.g. "braille", "halfblock", "mono".
+	Data   []byte
+}
+
+// Payload is the unvalidated input submitted by a client session.
+type Payload struct {
+	Text   string
+	Canvas *Canvas
+}
+
+// Message is a validated, server-stamped message broadcast to the room.
+type Message struct {
+	ID        uint64
+	Author    string
+	Timestamp time.Time
+	Text      string
+	Canvas    *Canvas
 }
 
 // Client represents one active subscriber in the Hub.
+// ID, Name, and Events are immutable after Join.
 type Client struct {
-	id        uint64
-	name      string
+	ID     uint64
+	Name   string
+	Events <-chan Event
+
 	events    chan Event
 	limiter   *rate.Limiter
 	closeOnce sync.Once
-	closed    atomic.Bool
-}
-
-// ID returns the unique numeric identifier assigned by the Hub.
-func (c *Client) ID() uint64 {
-	return c.id
-}
-
-// Name returns the unique display handle assigned by the Hub.
-func (c *Client) Name() string {
-	return c.name
-}
-
-// Events returns the read-only live event stream for this client.
-// The channel is closed when the client leaves, is evicted for slow consumption,
-// or the Hub shuts down.
-func (c *Client) Events() <-chan Event {
-	return c.events
 }
 
 func (c *Client) close() {
 	c.closeOnce.Do(func() {
-		c.closed.Store(true)
 		close(c.events)
 	})
 }
@@ -65,7 +96,8 @@ func (c *Client) close() {
 // Hub is the single-room, live-only in-memory broker shared by all SSH sessions.
 type Hub struct {
 	mu           sync.RWMutex
-	opts         Options
+	cfg          config.Config
+	onEvict      func(handle string)
 	clients      map[uint64]*Client
 	names        map[string]uint64
 	nextClientID uint64
@@ -73,62 +105,76 @@ type Hub struct {
 	closed       bool
 }
 
-// New constructs a Hub with defaults filled for zero-valued options.
-func New(opts Options) *Hub {
-	if opts.ClientQueueSize <= 0 {
-		opts.ClientQueueSize = 64
+// New constructs an in-memory Hub using cfg. Zero-valued fields fall back to config.Default().
+func New(cfg config.Config, onEvict func(handle string)) *Hub {
+	def := config.Default()
+	if cfg.ClientQueueSize <= 0 {
+		cfg.ClientQueueSize = def.ClientQueueSize
 	}
-	if opts.Clock == nil {
-		opts.Clock = time.Now
+	if cfg.MaxTextLength <= 0 {
+		cfg.MaxTextLength = def.MaxTextLength
 	}
-	if opts.Limits == (PayloadLimits{}) {
-		opts.Limits = DefaultPayloadLimits()
+	if cfg.MaxCanvasWidth <= 0 {
+		cfg.MaxCanvasWidth = def.MaxCanvasWidth
+	}
+	if cfg.MaxCanvasHeight <= 0 {
+		cfg.MaxCanvasHeight = def.MaxCanvasHeight
+	}
+	if cfg.MaxCanvasBytes <= 0 {
+		cfg.MaxCanvasBytes = def.MaxCanvasBytes
 	}
 
 	return &Hub{
-		opts:    opts,
+		cfg:     cfg,
+		onEvict: onEvict,
 		clients: make(map[uint64]*Client),
 		names:   make(map[string]uint64),
 	}
 }
 
 // Join registers a new client using the requested SSH username, disambiguating duplicates.
-// Returns the Client handle and a sorted snapshot of all currently online users.
+// Returns the Client and a sorted snapshot of all currently online handles.
 func (h *Hub) Join(rawUsername string) (*Client, []string, error) {
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
 		return nil, nil, ErrHubClosed
 	}
-	if h.opts.MaxClients > 0 && len(h.clients) >= h.opts.MaxClients {
+	if h.cfg.MaxConnections > 0 && len(h.clients) >= h.cfg.MaxConnections {
 		h.mu.Unlock()
 		return nil, nil, ErrRoomFull
 	}
 
 	h.nextClientID++
 	id := h.nextClientID
-	name := h.uniqueNameLocked(SanitizeHandle(rawUsername))
+	name := h.uniqueNameLocked(sanitizeHandle(rawUsername))
 
+	limiter := rate.NewLimiter(rate.Inf, 0)
+	if h.cfg.RateLimitPerSec > 0 && h.cfg.RateLimitBurst > 0 {
+		limiter = rate.NewLimiter(rate.Limit(h.cfg.RateLimitPerSec), h.cfg.RateLimitBurst)
+	}
+
+	ch := make(chan Event, h.cfg.ClientQueueSize)
 	client := &Client{
-		id:      id,
-		name:    name,
-		events:  make(chan Event, h.opts.ClientQueueSize),
-		limiter: newRateLimiter(h.opts.RateLimitPerSec, h.opts.RateLimitBurst),
+		ID:      id,
+		Name:    name,
+		Events:  ch,
+		events:  ch,
+		limiter: limiter,
 	}
 
 	h.clients[id] = client
 	h.names[name] = id
 	users := h.usersLocked()
-	now := h.opts.Clock()
+	now := time.Now()
 
-	joinEv := Event{
+	evicted := h.broadcastLocked(Event{
 		Kind:      EventJoin,
 		Timestamp: now,
 		User:      name,
 		Users:     users,
-	}
-	evicted := h.broadcastLocked(joinEv, id)
-	h.handleEvictedLocked(evicted, now)
+	}, id)
+	h.evictLocked(evicted, now)
 	if len(evicted) > 0 {
 		users = h.usersLocked()
 	}
@@ -146,41 +192,39 @@ func (h *Hub) Leave(c *Client) {
 	}
 
 	h.mu.Lock()
-	existing, ok := h.clients[c.id]
-	if !ok || existing != c {
+	if existing, ok := h.clients[c.ID]; !ok || existing != c {
 		h.mu.Unlock()
 		return
 	}
 
-	delete(h.clients, c.id)
-	delete(h.names, c.name)
+	delete(h.clients, c.ID)
+	delete(h.names, c.Name)
 	c.close()
 
 	var evicted []*Client
 	if !h.closed {
-		now := h.opts.Clock()
-		leaveEv := Event{
+		now := time.Now()
+		evicted = h.broadcastLocked(Event{
 			Kind:      EventLeave,
 			Timestamp: now,
-			User:      c.name,
+			User:      c.Name,
 			Users:     h.usersLocked(),
-		}
-		evicted = h.broadcastLocked(leaveEv, 0)
-		h.handleEvictedLocked(evicted, now)
+		}, 0)
+		h.evictLocked(evicted, now)
 	}
 	h.mu.Unlock()
 
 	h.notifyEvicted(evicted)
 }
 
-// Publish validates a client's payload, applies per-user rate limiting, stamps metadata,
+// Publish validates a client's payload, checks per-user rate limits, stamps metadata,
 // and fans out the message live to all connected sessions (including the sender).
 func (h *Hub) Publish(c *Client, raw Payload) (Message, error) {
 	if c == nil {
 		return Message{}, ErrNotJoined
 	}
 
-	normalized, err := ValidateAndNormalize(raw, h.opts.Limits)
+	clean, err := validatePayload(raw, h.cfg)
 	if err != nil {
 		return Message{}, err
 	}
@@ -190,8 +234,7 @@ func (h *Hub) Publish(c *Client, raw Payload) (Message, error) {
 		h.mu.Unlock()
 		return Message{}, ErrHubClosed
 	}
-	existing, ok := h.clients[c.id]
-	if !ok || existing != c {
+	if existing, ok := h.clients[c.ID]; !ok || existing != c {
 		h.mu.Unlock()
 		return Message{}, ErrNotJoined
 	}
@@ -201,23 +244,22 @@ func (h *Hub) Publish(c *Client, raw Payload) (Message, error) {
 	}
 
 	h.nextMsgID++
-	now := h.opts.Clock()
+	now := time.Now()
 	msg := Message{
 		ID:        h.nextMsgID,
-		Author:    c.name,
+		Author:    c.Name,
 		Timestamp: now,
-		Text:      normalized.Text,
-		Canvas:    normalized.Canvas,
+		Text:      clean.Text,
+		Canvas:    clean.Canvas,
 	}
 
-	ev := Event{
+	evicted := h.broadcastLocked(Event{
 		Kind:      EventMessage,
 		Timestamp: now,
-		User:      c.name,
+		User:      c.Name,
 		Message:   &msg,
-	}
-	evicted := h.broadcastLocked(ev, 0)
-	h.handleEvictedLocked(evicted, now)
+	}, 0)
+	h.evictLocked(evicted, now)
 	h.mu.Unlock()
 
 	h.notifyEvicted(evicted)
@@ -231,16 +273,6 @@ func (h *Hub) Users() []string {
 	return h.usersLocked()
 }
 
-// Stats returns current Hub counters.
-func (h *Hub) Stats() Stats {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return Stats{
-		ConnectedClients: len(h.clients),
-		TotalMessages:    h.nextMsgID,
-	}
-}
-
 // Close shuts down the Hub and closes every connected client's event stream.
 func (h *Hub) Close() {
 	h.mu.Lock()
@@ -252,7 +284,7 @@ func (h *Hub) Close() {
 	for id, c := range h.clients {
 		c.close()
 		delete(h.clients, id)
-		delete(h.names, c.name)
+		delete(h.names, c.Name)
 	}
 	h.mu.Unlock()
 }
@@ -267,7 +299,7 @@ func (h *Hub) uniqueNameLocked(base string) string {
 		if len(prefix)+len(tag) > maxHandleLength {
 			prefix = prefix[:maxHandleLength-len(tag)]
 		}
-		candidate := fmt.Sprintf("%s%s", prefix, tag)
+		candidate := prefix + tag
 		if _, exists := h.names[candidate]; !exists {
 			return candidate
 		}
@@ -284,7 +316,7 @@ func (h *Hub) usersLocked() []string {
 }
 
 // broadcastLocked performs a non-blocking fan-out. Any client whose outbound queue is full
-// is returned for eviction so a stalled SSH session can never block the room.
+// is returned for eviction so a stalled SSH session never blocks the room.
 func (h *Hub) broadcastLocked(ev Event, skipClientID uint64) []*Client {
 	var evicted []*Client
 	for id, target := range h.clients {
@@ -300,14 +332,14 @@ func (h *Hub) broadcastLocked(ev Event, skipClientID uint64) []*Client {
 	return evicted
 }
 
-func (h *Hub) handleEvictedLocked(evicted []*Client, now time.Time) {
+func (h *Hub) evictLocked(evicted []*Client, now time.Time) {
 	if len(evicted) == 0 {
 		return
 	}
 	for _, c := range evicted {
-		if existing, ok := h.clients[c.id]; ok && existing == c {
-			delete(h.clients, c.id)
-			delete(h.names, c.name)
+		if existing, ok := h.clients[c.ID]; ok && existing == c {
+			delete(h.clients, c.ID)
+			delete(h.names, c.Name)
 			c.close()
 		}
 	}
@@ -316,13 +348,7 @@ func (h *Hub) handleEvictedLocked(evicted []*Client, now time.Time) {
 	}
 	users := h.usersLocked()
 	for _, c := range evicted {
-		leaveEv := Event{
-			Kind:      EventLeave,
-			Timestamp: now,
-			User:      c.name,
-			Users:     users,
-		}
-		// Best-effort notice for evicted peers; do not recurse.
+		leaveEv := Event{Kind: EventLeave, Timestamp: now, User: c.Name, Users: users}
 		for _, target := range h.clients {
 			select {
 			case target.events <- leaveEv:
@@ -333,10 +359,120 @@ func (h *Hub) handleEvictedLocked(evicted []*Client, now time.Time) {
 }
 
 func (h *Hub) notifyEvicted(evicted []*Client) {
-	if h.opts.OnEvict == nil {
+	if h.onEvict == nil {
 		return
 	}
 	for _, c := range evicted {
-		h.opts.OnEvict(c.name)
+		h.onEvict(c.Name)
 	}
+}
+
+func sanitizeHandle(raw string) string {
+	var b strings.Builder
+	b.Grow(maxHandleLength)
+
+	for _, r := range raw {
+		if b.Len() >= maxHandleLength {
+			break
+		}
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		}
+	}
+
+	if handle := strings.Trim(b.String(), ".-_"); handle != "" {
+		return handle
+	}
+	return defaultGuestHandle
+}
+
+// validatePayload strips terminal escape/control sequences from text, checks length
+// and canvas bounds, and defensively clones canvas bytes before broadcasting.
+func validatePayload(raw Payload, cfg config.Config) (Payload, error) {
+	// Strip ANSI CSI/OSC escape sequences and control characters from text.
+	var textBuf strings.Builder
+	textBuf.Grow(len(raw.Text))
+	for i := 0; i < len(raw.Text); {
+		if raw.Text[i] == '\x1b' {
+			i++
+			if i >= len(raw.Text) {
+				break
+			}
+			switch raw.Text[i] {
+			case '[': // CSI: ESC [ ... final byte (0x40..0x7E)
+				i++
+				for i < len(raw.Text) && (raw.Text[i] < 0x40 || raw.Text[i] > 0x7e) {
+					i++
+				}
+				if i < len(raw.Text) {
+					i++
+				}
+			case ']': // OSC: ESC ] ... (BEL or ESC \)
+				i++
+				for i < len(raw.Text) {
+					if raw.Text[i] == '\x07' {
+						i++
+						break
+					}
+					if raw.Text[i] == '\x1b' && i+1 < len(raw.Text) && raw.Text[i+1] == '\\' {
+						i += 2
+						break
+					}
+					i++
+				}
+			default:
+				i++
+			}
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(raw.Text[i:])
+		i += size
+		switch {
+		case r == '\t' || r == '\n' || r == '\r':
+			textBuf.WriteByte(' ')
+		case r == utf8.RuneError && size == 1, unicode.IsControl(r):
+			continue
+		default:
+			textBuf.WriteRune(r)
+		}
+	}
+
+	text := strings.TrimSpace(textBuf.String())
+	if utf8.RuneCountInString(text) > cfg.MaxTextLength {
+		return Payload{}, fmt.Errorf("%w (max %d characters)", ErrTextTooLong, cfg.MaxTextLength)
+	}
+
+	var canvas *Canvas
+	if raw.Canvas != nil {
+		if raw.Canvas.Width <= 0 || raw.Canvas.Height <= 0 || len(raw.Canvas.Data) == 0 {
+			return Payload{}, ErrCanvasInvalid
+		}
+		if raw.Canvas.Width > cfg.MaxCanvasWidth ||
+			raw.Canvas.Height > cfg.MaxCanvasHeight ||
+			len(raw.Canvas.Data) > cfg.MaxCanvasBytes {
+			return Payload{}, ErrCanvasTooLarge
+		}
+		format := strings.ToLower(strings.TrimSpace(raw.Canvas.Format))
+		if len(format) > maxCanvasFormatLength {
+			return Payload{}, ErrCanvasInvalid
+		}
+		for _, r := range format {
+			if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
+				return Payload{}, ErrCanvasInvalid
+			}
+		}
+		data := make([]byte, len(raw.Canvas.Data))
+		copy(data, raw.Canvas.Data)
+		canvas = &Canvas{
+			Width:  raw.Canvas.Width,
+			Height: raw.Canvas.Height,
+			Format: format,
+			Data:   data,
+		}
+	}
+
+	if text == "" && canvas == nil {
+		return Payload{}, ErrEmptyPayload
+	}
+	return Payload{Text: text, Canvas: canvas}, nil
 }

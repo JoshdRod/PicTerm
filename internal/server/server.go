@@ -9,21 +9,29 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/ssh"
 	"github.com/charmbracelet/wish"
-	"github.com/charmbracelet/wish/activeterm"
 	wishbt "github.com/charmbracelet/wish/bubbletea"
 
 	"github.com/JoshdRod/PicTerm/internal/config"
 	"github.com/JoshdRod/PicTerm/internal/hub"
 )
 
+var (
+	// ErrMaxConnections is returned when the global concurrent session limit is reached.
+	ErrMaxConnections = errors.New("server is at maximum capacity")
+	// ErrMaxConnsPerIP is returned when a single client IP exceeds its concurrent session limit.
+	ErrMaxConnsPerIP = errors.New("too many concurrent connections from your IP")
+)
+
 // SessionParams supplies everything a per-session Bubble Tea model needs
-// without leaking SSH transport internals into the TUI layer.
+// without exposing SSH transport details to the TUI layer.
 type SessionParams struct {
 	Client        *hub.Client
 	InitialUsers  []string
@@ -41,11 +49,15 @@ type ModelFactory func(params SessionParams) tea.Model
 type Server struct {
 	cfg          config.Config
 	hub          *hub.Hub
-	limiter      *ConnLimiter
 	logger       *slog.Logger
 	modelFactory ModelFactory
 	sshServer    *ssh.Server
 	sessionsWg   sync.WaitGroup
+
+	// Global and per-IP concurrent session tracking.
+	connMu    sync.Mutex
+	connTotal int
+	connPerIP map[string]int
 }
 
 // New creates and configures an embedded SSH Server.
@@ -72,25 +84,19 @@ func New(cfg config.Config, h *hub.Hub, logger *slog.Logger, factory ModelFactor
 	s := &Server{
 		cfg:          cfg,
 		hub:          h,
-		limiter:      NewConnLimiter(cfg.MaxConnections, cfg.MaxConnsPerIP),
 		logger:       logger,
 		modelFactory: factory,
+		connPerIP:    make(map[string]int),
 	}
 
-	// wish.WithMiddleware composes first-to-last, so the LAST middleware runs FIRST.
 	opts := []ssh.Option{
 		wish.WithAddress(cfg.Addr()),
 		wish.WithHostKeyPath(cfg.HostKeyPath),
 		wish.WithVersion("PicTerm"),
-		wish.WithMiddleware(
-			wishbt.Middleware(s.bubbleTeaHandler),
-			hubSessionMiddleware(s.hub, s.logger),
-			activeterm.Middleware(),
-			connLimitMiddleware(s.limiter, s.logger),
-			loggingMiddleware(s.logger),
-			trackSessionMiddleware(&s.sessionsWg),
-			recoverMiddleware(s.logger),
-		),
+		func(srv *ssh.Server) error {
+			srv.Handler = s.handleSession
+			return nil
+		},
 	}
 	if cfg.IdleTimeout > 0 {
 		opts = append(opts, wish.WithIdleTimeout(cfg.IdleTimeout))
@@ -104,9 +110,8 @@ func New(cfg config.Config, h *hub.Hub, logger *slog.Logger, factory ModelFactor
 	return s, nil
 }
 
-// Run binds the configured TCP address synchronously (so bind errors return
-// immediately) and serves SSH connections until ctx is canceled, then drains
-// active sessions within the configured ShutdownTimeout.
+// Run binds the configured TCP address synchronously (returning bind errors
+// immediately) and serves SSH connections until ctx is canceled.
 func (s *Server) Run(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return nil
@@ -116,15 +121,19 @@ func (s *Server) Run(ctx context.Context) error {
 		return fmt.Errorf("listen on %s: %w", s.cfg.Addr(), err)
 	}
 	s.logger.Info("picterm ssh server listening", "addr", ln.Addr().String(), "host_key", s.cfg.HostKeyPath)
-	return s.ServeContext(ctx, ln)
+	return s.Serve(ctx, ln)
 }
 
-// ServeContext serves SSH connections on ln until ctx is canceled or Serve fails,
+// Serve accepts SSH connections on ln until ctx is canceled or Serve fails,
 // then gracefully drains active sessions before returning.
-func (s *Server) ServeContext(ctx context.Context, ln net.Listener) error {
+func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	serveErr := make(chan error, 1)
 	go func() {
-		serveErr <- s.Serve(ln)
+		err := s.sshServer.Serve(ln)
+		if errors.Is(err, ssh.ErrServerClosed) {
+			err = nil
+		}
+		serveErr <- err
 	}()
 
 	select {
@@ -144,25 +153,6 @@ func (s *Server) ServeContext(ctx context.Context, ln net.Listener) error {
 		}
 		return err
 	}
-}
-
-// ListenAndServe binds the configured TCP address and serves SSH connections until shutdown.
-func (s *Server) ListenAndServe() error {
-	ln, err := net.Listen("tcp", s.cfg.Addr())
-	if err != nil {
-		return fmt.Errorf("listen on %s: %w", s.cfg.Addr(), err)
-	}
-	s.logger.Info("picterm ssh server listening", "addr", ln.Addr().String(), "host_key", s.cfg.HostKeyPath)
-	return s.Serve(ln)
-}
-
-// Serve accepts SSH connections on the provided listener until shutdown.
-func (s *Server) Serve(ln net.Listener) error {
-	err := s.sshServer.Serve(ln)
-	if err != nil && !errors.Is(err, ssh.ErrServerClosed) {
-		return err
-	}
-	return nil
 }
 
 // Shutdown stops accepting new SSH connections, closes the Hub (causing active
@@ -185,8 +175,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	var drainErr error
 	select {
 	case <-sessionsDrained:
-		// All interactive sessions exited cleanly; close any lingering TCP sockets
-		// (e.g. multiplexed or programmatic SSH clients kept open after shell exit).
 		_ = s.sshServer.Close()
 	case <-ctx.Done():
 		drainErr = ctx.Err()
@@ -203,19 +191,71 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return nil
 }
 
-// Limiter returns the server's active connection limiter (useful for metrics/tests).
-func (s *Server) Limiter() *ConnLimiter {
-	return s.limiter
-}
+// handleSession runs the full lifecycle for one incoming SSH session top-to-bottom.
+func (s *Server) handleSession(sess ssh.Session) {
+	s.sessionsWg.Add(1)
+	defer s.sessionsWg.Done()
 
-func (s *Server) bubbleTeaHandler(sess ssh.Session) (tea.Model, []tea.ProgramOption) {
-	state, ok := getHubSessionState(sess)
-	if !ok {
-		s.logger.Error("missing hub session state in context", "user", sess.User())
-		return nil, nil
+	start := time.Now()
+	remote := sess.RemoteAddr().String()
+	pty, windowChanges, hasPty := sess.Pty()
+
+	s.logger.Info("ssh session connected",
+		"user", sess.User(),
+		"remote", remote,
+		"pty", hasPty,
+		"term", pty.Term,
+		"width", pty.Window.Width,
+		"height", pty.Window.Height,
+	)
+	defer func() {
+		if r := recover(); r != nil {
+			s.logger.Error("panic in ssh session",
+				"panic", r,
+				"user", sess.User(),
+				"remote", remote,
+				"stack", string(debug.Stack()),
+			)
+			wish.Fatalln(sess, "internal server error")
+		}
+		s.logger.Info("ssh session disconnected",
+			"user", sess.User(),
+			"remote", remote,
+			"duration", time.Since(start).Round(time.Millisecond),
+		)
+	}()
+
+	// 1. Enforce global and per-IP concurrent session caps.
+	release, err := s.acquireConn(remote)
+	if err != nil {
+		s.logger.Warn("ssh session rejected", "remote", remote, "user", sess.User(), "reason", err.Error())
+		wish.Fatalln(sess, "Connection rejected:", err.Error())
+		return
+	}
+	defer release()
+
+	// 2. Require an interactive terminal (reject non-PTY exec like `ssh host ls`).
+	if !hasPty {
+		wish.Fatalln(sess, "Requires an interactive terminal (PTY).")
+		return
 	}
 
-	pty, _, _ := sess.Pty()
+	// 3. Join the shared in-memory Hub.
+	client, users, err := s.hub.Join(sess.User())
+	if err != nil {
+		msg := "Unable to join PicTerm right now."
+		if errors.Is(err, hub.ErrRoomFull) {
+			msg = "PicTerm is currently full. Please try again later."
+		} else if errors.Is(err, hub.ErrHubClosed) {
+			msg = "PicTerm server is shutting down."
+		}
+		s.logger.Warn("ssh session failed to join hub", "remote", remote, "user", sess.User(), "error", err)
+		wish.Fatalln(sess, msg)
+		return
+	}
+	defer s.hub.Leave(client)
+
+	// 4. Construct and run the per-session Bubble Tea TUI bound directly to this SSH stream.
 	width, height := pty.Window.Width, pty.Window.Height
 	if width <= 0 {
 		width = 80
@@ -225,15 +265,67 @@ func (s *Server) bubbleTeaHandler(sess ssh.Session) (tea.Model, []tea.ProgramOpt
 	}
 
 	model := s.modelFactory(SessionParams{
-		Client:        state.client,
-		InitialUsers:  state.initialUsers,
+		Client:        client,
+		InitialUsers:  users,
 		Renderer:      wishbt.MakeRenderer(sess),
 		Width:         width,
 		Height:        height,
 		MaxTextLength: s.cfg.MaxTextLength,
 	})
 
-	return model, []tea.ProgramOption{
-		tea.WithAltScreen(),
+	opts := append(wishbt.MakeOptions(sess), tea.WithAltScreen())
+	program := tea.NewProgram(model, opts...)
+
+	ctx, cancel := context.WithCancel(sess.Context())
+	defer cancel()
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				program.Quit()
+				return
+			case w := <-windowChanges:
+				program.Send(tea.WindowSizeMsg{Width: w.Width, Height: w.Height})
+			}
+		}
+	}()
+
+	if _, err := program.Run(); err != nil {
+		s.logger.Debug("tui exited with error", "handle", client.Name, "error", err)
 	}
+	program.Kill()
+}
+
+func (s *Server) acquireConn(remoteAddr string) (func(), error) {
+	ip, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		ip = remoteAddr
+	}
+
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+
+	if s.cfg.MaxConnections > 0 && s.connTotal >= s.cfg.MaxConnections {
+		return nil, ErrMaxConnections
+	}
+	if s.cfg.MaxConnsPerIP > 0 && s.connPerIP[ip] >= s.cfg.MaxConnsPerIP {
+		return nil, ErrMaxConnsPerIP
+	}
+
+	s.connTotal++
+	s.connPerIP[ip]++
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.connMu.Lock()
+			defer s.connMu.Unlock()
+			s.connTotal--
+			if s.connPerIP[ip] <= 1 {
+				delete(s.connPerIP, ip)
+			} else {
+				s.connPerIP[ip]--
+			}
+		})
+	}, nil
 }

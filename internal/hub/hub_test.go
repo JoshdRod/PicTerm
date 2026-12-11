@@ -9,7 +9,15 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/JoshdRod/PicTerm/internal/config"
 )
+
+func testConfig() config.Config {
+	cfg := config.Default()
+	cfg.RateLimitPerSec = 0 // disabled by default unless testing rate limit
+	return cfg
+}
 
 func TestSanitizeHandle(t *testing.T) {
 	cases := []struct {
@@ -26,41 +34,39 @@ func TestSanitizeHandle(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		if got := SanitizeHandle(tc.in); got != tc.want {
-			t.Errorf("SanitizeHandle(%q) = %q, want %q", tc.in, got, tc.want)
+		if got := sanitizeHandle(tc.in); got != tc.want {
+			t.Errorf("sanitizeHandle(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }
 
 func TestJoinDisambiguationAndReuse(t *testing.T) {
-	h := New(Options{})
+	h := New(testConfig(), nil)
 	defer h.Close()
 
 	c1, u1, err := h.Join("alice")
 	if err != nil {
 		t.Fatalf("join 1: %v", err)
 	}
-	if c1.Name() != "alice" || !slices.Equal(u1, []string{"alice"}) {
-		t.Fatalf("unexpected c1=%q users=%v", c1.Name(), u1)
+	if c1.Name != "alice" || !slices.Equal(u1, []string{"alice"}) {
+		t.Fatalf("unexpected c1=%q users=%v", c1.Name, u1)
 	}
 
 	c2, u2, err := h.Join("alice")
 	if err != nil {
 		t.Fatalf("join 2: %v", err)
 	}
-	if c2.Name() != "alice-2" || !slices.Equal(u2, []string{"alice", "alice-2"}) {
-		t.Fatalf("unexpected c2=%q users=%v", c2.Name(), u2)
+	if c2.Name != "alice-2" || !slices.Equal(u2, []string{"alice", "alice-2"}) {
+		t.Fatalf("unexpected c2=%q users=%v", c2.Name, u2)
 	}
 
-	// c1 receives join notification for alice-2.
-	ev := readEvent(t, c1.Events())
+	ev := readEvent(t, c1.Events)
 	if ev.Kind != EventJoin || ev.User != "alice-2" || !slices.Equal(ev.Users, []string{"alice", "alice-2"}) {
 		t.Fatalf("unexpected join event: %+v", ev)
 	}
 
-	// Leave original alice; next alice reclaims "alice".
 	h.Leave(c1)
-	leaveEv := readEvent(t, c2.Events())
+	leaveEv := readEvent(t, c2.Events)
 	if leaveEv.Kind != EventLeave || leaveEv.User != "alice" || !slices.Equal(leaveEv.Users, []string{"alice-2"}) {
 		t.Fatalf("unexpected leave event: %+v", leaveEv)
 	}
@@ -69,13 +75,15 @@ func TestJoinDisambiguationAndReuse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("join 3: %v", err)
 	}
-	if c3.Name() != "alice" {
-		t.Fatalf("expected reclaimed handle alice, got %q", c3.Name())
+	if c3.Name != "alice" {
+		t.Fatalf("expected reclaimed handle alice, got %q", c3.Name)
 	}
 }
 
 func TestRoomCapacity(t *testing.T) {
-	h := New(Options{MaxClients: 2})
+	cfg := testConfig()
+	cfg.MaxConnections = 2
+	h := New(cfg, nil)
 	defer h.Close()
 
 	c1, _, err := h.Join("a")
@@ -96,8 +104,7 @@ func TestRoomCapacity(t *testing.T) {
 }
 
 func TestLiveOnlyNoHistoryAndBroadcast(t *testing.T) {
-	fixedTime := time.Date(2026, 12, 11, 20, 0, 0, 0, time.UTC)
-	h := New(Options{Clock: func() time.Time { return fixedTime }})
+	h := New(testConfig(), nil)
 	defer h.Close()
 
 	alice, _, err := h.Join("alice")
@@ -105,20 +112,18 @@ func TestLiveOnlyNoHistoryAndBroadcast(t *testing.T) {
 		t.Fatalf("alice join: %v", err)
 	}
 
-	// Publish before Bob joins.
 	msg1, err := h.Publish(alice, Payload{Text: "before bob"})
 	if err != nil {
 		t.Fatalf("publish 1: %v", err)
 	}
-	if msg1.ID != 1 || msg1.Author != "alice" || msg1.Text != "before bob" || !msg1.Timestamp.Equal(fixedTime) {
+	if msg1.ID != 1 || msg1.Author != "alice" || msg1.Text != "before bob" || msg1.Timestamp.IsZero() {
 		t.Fatalf("unexpected msg1: %+v", msg1)
 	}
-	ev := readEvent(t, alice.Events())
+	ev := readEvent(t, alice.Events)
 	if ev.Kind != EventMessage || ev.Message.Text != "before bob" {
 		t.Fatalf("alice did not receive own message: %+v", ev)
 	}
 
-	// Bob joins later — should NOT have any historical messages queued.
 	bob, users, err := h.Join("bob")
 	if err != nil {
 		t.Fatalf("bob join: %v", err)
@@ -127,19 +132,17 @@ func TestLiveOnlyNoHistoryAndBroadcast(t *testing.T) {
 		t.Fatalf("unexpected users snapshot: %v", users)
 	}
 	select {
-	case unexpected := <-bob.Events():
+	case unexpected := <-bob.Events:
 		t.Fatalf("late joiner unexpectedly received history: %+v", unexpected)
 	default:
 	}
 
-	// Drain bob's join event from alice.
-	_ = readEvent(t, alice.Events())
+	_ = readEvent(t, alice.Events) // drain bob's join event
 
-	// Publish after Bob joins — both receive live.
 	if _, err := h.Publish(bob, Payload{Text: "hi alice!"}); err != nil {
 		t.Fatalf("publish 2: %v", err)
 	}
-	for name, ch := range map[string]<-chan Event{"alice": alice.Events(), "bob": bob.Events()} {
+	for name, ch := range map[string]<-chan Event{"alice": alice.Events, "bob": bob.Events} {
 		got := readEvent(t, ch)
 		if got.Kind != EventMessage || got.Message.Author != "bob" || got.Message.Text != "hi alice!" {
 			t.Fatalf("%s received unexpected event: %+v", name, got)
@@ -148,20 +151,17 @@ func TestLiveOnlyNoHistoryAndBroadcast(t *testing.T) {
 }
 
 func TestPayloadValidationAndCanvasCloning(t *testing.T) {
-	limits := PayloadLimits{
-		MaxTextLength:   10,
-		MaxCanvasWidth:  32,
-		MaxCanvasHeight: 16,
-		MaxCanvasBytes:  64,
-	}
+	cfg := testConfig()
+	cfg.MaxTextLength = 10
+	cfg.MaxCanvasWidth = 32
+	cfg.MaxCanvasHeight = 16
+	cfg.MaxCanvasBytes = 64
 
-	// Empty payload rejected.
-	if _, err := ValidateAndNormalize(Payload{Text: "   \t\n"}, limits); !errors.Is(err, ErrEmptyPayload) {
+	if _, err := validatePayload(Payload{Text: "   \t\n"}, cfg); !errors.Is(err, ErrEmptyPayload) {
 		t.Fatalf("expected ErrEmptyPayload, got %v", err)
 	}
 
-	// ANSI escape sequences stripped safely.
-	norm, err := ValidateAndNormalize(Payload{Text: "\x1b[31mhi\x1b[0m \x1b]0;title\x07ok"}, limits)
+	norm, err := validatePayload(Payload{Text: "\x1b[31mhi\x1b[0m \x1b]0;title\x07ok"}, cfg)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -169,33 +169,30 @@ func TestPayloadValidationAndCanvasCloning(t *testing.T) {
 		t.Fatalf("expected sanitized text %q, got %q", "hi ok", norm.Text)
 	}
 
-	// Text length enforced by rune count.
-	if _, err := ValidateAndNormalize(Payload{Text: "12345678901"}, limits); !errors.Is(err, ErrTextTooLong) {
+	if _, err := validatePayload(Payload{Text: "12345678901"}, cfg); !errors.Is(err, ErrTextTooLong) {
 		t.Fatalf("expected ErrTextTooLong, got %v", err)
 	}
 
-	// Canvas validation errors.
-	if _, err := ValidateAndNormalize(Payload{Canvas: &Canvas{Width: 0, Height: 10, Data: []byte{1}}}, limits); !errors.Is(err, ErrCanvasInvalid) {
+	if _, err := validatePayload(Payload{Canvas: &Canvas{Width: 0, Height: 10, Data: []byte{1}}}, cfg); !errors.Is(err, ErrCanvasInvalid) {
 		t.Fatalf("expected ErrCanvasInvalid for zero width, got %v", err)
 	}
-	if _, err := ValidateAndNormalize(Payload{Canvas: &Canvas{Width: 10, Height: 10, Data: nil}}, limits); !errors.Is(err, ErrCanvasInvalid) {
+	if _, err := validatePayload(Payload{Canvas: &Canvas{Width: 10, Height: 10, Data: nil}}, cfg); !errors.Is(err, ErrCanvasInvalid) {
 		t.Fatalf("expected ErrCanvasInvalid for empty data, got %v", err)
 	}
-	if _, err := ValidateAndNormalize(Payload{Canvas: &Canvas{Width: 10, Height: 10, Format: "bad format!", Data: []byte{1}}}, limits); !errors.Is(err, ErrCanvasInvalid) {
+	if _, err := validatePayload(Payload{Canvas: &Canvas{Width: 10, Height: 10, Format: "bad format!", Data: []byte{1}}}, cfg); !errors.Is(err, ErrCanvasInvalid) {
 		t.Fatalf("expected ErrCanvasInvalid for bad format, got %v", err)
 	}
-	if _, err := ValidateAndNormalize(Payload{Canvas: &Canvas{Width: 33, Height: 10, Data: []byte{1}}}, limits); !errors.Is(err, ErrCanvasTooLarge) {
+	if _, err := validatePayload(Payload{Canvas: &Canvas{Width: 33, Height: 10, Data: []byte{1}}}, cfg); !errors.Is(err, ErrCanvasTooLarge) {
 		t.Fatalf("expected ErrCanvasTooLarge for width, got %v", err)
 	}
-	if _, err := ValidateAndNormalize(Payload{Canvas: &Canvas{Width: 10, Height: 10, Data: make([]byte, 65)}}, limits); !errors.Is(err, ErrCanvasTooLarge) {
+	if _, err := validatePayload(Payload{Canvas: &Canvas{Width: 10, Height: 10, Data: make([]byte, 65)}}, cfg); !errors.Is(err, ErrCanvasTooLarge) {
 		t.Fatalf("expected ErrCanvasTooLarge for bytes, got %v", err)
 	}
 
-	// Canvas-only payload valid and defensively cloned.
 	srcData := []byte{0x01, 0x02, 0x03}
-	norm, err = ValidateAndNormalize(Payload{
+	norm, err = validatePayload(Payload{
 		Canvas: &Canvas{Width: 16, Height: 8, Format: "Braille", Data: srcData},
-	}, limits)
+	}, cfg)
 	if err != nil {
 		t.Fatalf("expected valid canvas payload, got %v", err)
 	}
@@ -209,10 +206,10 @@ func TestPayloadValidationAndCanvasCloning(t *testing.T) {
 }
 
 func TestPerUserRateLimit(t *testing.T) {
-	h := New(Options{
-		RateLimitPerSec: 0.1, // very slow refill
-		RateLimitBurst:  2,
-	})
+	cfg := testConfig()
+	cfg.RateLimitPerSec = 0.1
+	cfg.RateLimitBurst = 2
+	h := New(cfg, nil)
 	defer h.Close()
 
 	c, _, err := h.Join("alice")
@@ -233,11 +230,10 @@ func TestPerUserRateLimit(t *testing.T) {
 
 func TestSlowConsumerEviction(t *testing.T) {
 	var evictedName atomic.Value
-	h := New(Options{
-		ClientQueueSize: 2,
-		OnEvict: func(name string) {
-			evictedName.Store(name)
-		},
+	cfg := testConfig()
+	cfg.ClientQueueSize = 2
+	h := New(cfg, func(name string) {
+		evictedName.Store(name)
 	})
 	defer h.Close()
 
@@ -250,14 +246,13 @@ func TestSlowConsumerEviction(t *testing.T) {
 		t.Fatalf("join fast: %v", err)
 	}
 
-	// Publish 4 messages without draining slow; drain fast continuously.
 	for i := 1; i <= 4; i++ {
 		if _, err := h.Publish(fast, Payload{Text: fmt.Sprintf("m%d", i)}); err != nil {
 			t.Fatalf("publish %d: %v", i, err)
 		}
 		for {
 			select {
-			case <-fast.Events():
+			case <-fast.Events:
 			default:
 				goto drained
 			}
@@ -269,8 +264,7 @@ func TestSlowConsumerEviction(t *testing.T) {
 		t.Fatalf("expected slow client to be evicted, got %q", got)
 	}
 
-	// slow's event channel must be closed after draining buffered items.
-	for range slow.Events() {
+	for range slow.Events {
 	}
 
 	if users := h.Users(); !slices.Equal(users, []string{"fast"}) {
@@ -279,10 +273,10 @@ func TestSlowConsumerEviction(t *testing.T) {
 }
 
 func TestHubCloseAndConcurrentStress(t *testing.T) {
-	h := New(Options{
-		MaxClients:      64,
-		ClientQueueSize: 32,
-	})
+	cfg := testConfig()
+	cfg.MaxConnections = 64
+	cfg.ClientQueueSize = 32
+	h := New(cfg, nil)
 
 	var wg sync.WaitGroup
 	for i := 0; i < 16; i++ {
@@ -298,7 +292,7 @@ func TestHubCloseAndConcurrentStress(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				for range c.Events() {
+				for range c.Events {
 				}
 			}()
 
@@ -311,13 +305,12 @@ func TestHubCloseAndConcurrentStress(t *testing.T) {
 	}
 	wg.Wait()
 
-	// Join one client, then close the Hub and confirm channel closes cleanly.
 	c, _, err := h.Join("last")
 	if err != nil {
 		t.Fatalf("join last: %v", err)
 	}
 	h.Close()
-	if _, ok := <-c.Events(); ok {
+	if _, ok := <-c.Events; ok {
 		t.Fatalf("expected closed events channel after Hub.Close()")
 	}
 	if _, _, err := h.Join("after-close"); !errors.Is(err, ErrHubClosed) {

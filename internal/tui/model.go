@@ -127,7 +127,7 @@ func New(p Params) *Model {
 	m.appendEntry(feedEntry{
 		timestamp: time.Now(),
 		system:    true,
-		text:      fmt.Sprintf("Connected as %s. Live room — messages are not saved.", p.Client.Name()),
+		text:      fmt.Sprintf("Connected as %s. Live room — messages are not saved.", p.Client.Name),
 	})
 	m.resizeInput()
 	return m
@@ -137,7 +137,7 @@ func New(p Params) *Model {
 func (m *Model) Init() tea.Cmd {
 	return tea.Batch(
 		textinput.Blink,
-		waitForHubEvent(m.client.Events()),
+		waitForHubEvent(m.client.Events),
 	)
 }
 
@@ -155,7 +155,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case hubEventMsg:
 		m.handleHubEvent(hub.Event(msg))
-		return m, waitForHubEvent(m.client.Events())
+		return m, waitForHubEvent(m.client.Events)
 
 	case tea.KeyMsg:
 		switch msg.Type {
@@ -266,7 +266,7 @@ func (m *Model) View() string {
 
 	headerText := fmt.Sprintf(
 		"PicTerm  |  you: %s  |  %d online  |  Enter: send  Esc/Ctrl+C: quit",
-		m.client.Name(),
+		m.client.Name,
 		len(m.users),
 	)
 	header := m.styles.header.Width(width).Render(truncateRunes(headerText, max(1, width-2)))
@@ -338,7 +338,7 @@ func (m *Model) renderFeed(maxWidth, maxLines int) string {
 		}
 
 		authorStyle := m.styles.peerAuthor
-		if e.author == m.client.Name() {
+		if e.author == m.client.Name {
 			authorStyle = m.styles.selfAuthor
 		}
 		prefixLen := 11 + len([]rune(e.author)) + 2
@@ -362,7 +362,7 @@ func (m *Model) renderUsers(maxWidth, maxLines int) string {
 		}
 		label := name
 		style := m.styles.peerUser
-		if name == m.client.Name() {
+		if name == m.client.Name {
 			label = name + " (you)"
 			style = m.styles.selfUser
 		}

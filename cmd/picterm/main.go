@@ -57,20 +57,8 @@ func run(cfg config.Config) error {
 		Level: cfg.LogLevel,
 	}))
 
-	roomHub := hub.New(hub.Options{
-		MaxClients:      cfg.MaxConnections,
-		ClientQueueSize: cfg.ClientQueueSize,
-		RateLimitPerSec: cfg.RateLimitPerSec,
-		RateLimitBurst:  cfg.RateLimitBurst,
-		Limits: hub.PayloadLimits{
-			MaxTextLength:   cfg.MaxTextLength,
-			MaxCanvasWidth:  cfg.MaxCanvasWidth,
-			MaxCanvasHeight: cfg.MaxCanvasHeight,
-			MaxCanvasBytes:  cfg.MaxCanvasBytes,
-		},
-		OnEvict: func(name string) {
-			logger.Warn("evicted slow client", "handle", name)
-		},
+	roomHub := hub.New(cfg, func(name string) {
+		logger.Warn("evicted slow client", "handle", name)
 	})
 
 	modelFactory := func(p server.SessionParams) tea.Model {

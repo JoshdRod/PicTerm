@@ -7,14 +7,15 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/JoshdRod/PicTerm/internal/config"
 	"github.com/JoshdRod/PicTerm/internal/hub"
 )
 
 func TestModelSubmitAndReceiveEvents(t *testing.T) {
-	room := hub.New(hub.Options{
-		RateLimitPerSec: 0.1,
-		RateLimitBurst:  1,
-	})
+	cfg := config.Default()
+	cfg.RateLimitPerSec = 0.1
+	cfg.RateLimitBurst = 1
+	room := hub.New(cfg, nil)
 	defer room.Close()
 
 	alice, users, err := room.Join("alice")
@@ -31,21 +32,18 @@ func TestModelSubmitAndReceiveEvents(t *testing.T) {
 		MaxTextLength: 100,
 	})
 
-	// Initial render shows handle and online count.
 	view := m.View()
 	if !strings.Contains(view, "alice") || !strings.Contains(view, "1 online") {
 		t.Fatalf("unexpected initial view:\n%s", view)
 	}
 
-	// Type a message and press Enter.
 	for _, r := range "hello world" {
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
 	}
 	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 
-	// Pull broadcast event from Hub channel into Model.
 	select {
-	case ev := <-alice.Events():
+	case ev := <-alice.Events:
 		m.Update(hubEventMsg(ev))
 	case <-time.After(time.Second):
 		t.Fatal("expected broadcast event after Enter")
@@ -56,7 +54,6 @@ func TestModelSubmitAndReceiveEvents(t *testing.T) {
 		t.Fatalf("expected published message in view:\n%s", view)
 	}
 
-	// Immediate second message hits rate limit and surfaces inline status without quitting.
 	m.input.SetValue("too fast")
 	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if cmd != nil {
@@ -66,7 +63,6 @@ func TestModelSubmitAndReceiveEvents(t *testing.T) {
 		t.Fatalf("expected rate limit warning in view:\n%s", m.View())
 	}
 
-	// Canvas message displays canvas badge.
 	m.Update(hubEventMsg(hub.Event{
 		Kind:      hub.EventMessage,
 		Timestamp: time.Now(),
@@ -83,13 +79,11 @@ func TestModelSubmitAndReceiveEvents(t *testing.T) {
 		t.Fatalf("expected canvas badge in view:\n%s", m.View())
 	}
 
-	// Narrow terminal resize renders cleanly without panic.
 	m.Update(tea.WindowSizeMsg{Width: 36, Height: 12})
 	if out := m.View(); out == "" {
 		t.Fatal("expected non-empty view on narrow terminal")
 	}
 
-	// Hub close triggers tea.Quit.
 	_, quitCmd := m.Update(hubClosedMsg{})
 	if quitCmd == nil {
 		t.Fatal("expected quit command on hubClosedMsg")
