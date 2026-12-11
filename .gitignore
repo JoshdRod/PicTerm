@@ -1,0 +1,9 @@
+# Compiled binary & test artifacts
+/picterm
+*.test
+coverage.out
+
+# Auto-generated SSH host keys
+.ssh/
+id_ed25519
+id_ed25519.pub
