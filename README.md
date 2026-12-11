@@ -51,7 +51,24 @@ All options are configured via CLI flags (run `./picterm --help` for full usage)
 - `internal/config` — `Config` struct, defaults, and bounds validation.
 - `internal/hub` — Pure in-memory single-room pub/sub broker (no SSH/TUI dependencies): handle sanitization & disambiguation, extensible `Message` + `Canvas` validation, per-user token-bucket rate limiting, and non-blocking fan-out with slow-consumer eviction.
 - `internal/server` — Embedded `wish` SSH-2 server with panic recovery, structured logging, global/per-IP connection caps, PTY enforcement, and Bubble Tea session bridging.
-- `internal/tui` — Minimal stub Bubble Tea client for verifying end-to-end live broadcasting over SSH
+- `internal/tui` — Bubble Tea chat client: live text feed and a Pictochat-style drawpad (`Ctrl+D`) whose drawings are sent as `picterm-cells` canvases and rendered inline in the feed.
+- `internal/draw` — UI-agnostic drawing canvas: braille (2x4 dots per cell) and character brushes, line interpolation between mouse samples, 256-colour cells, undo.
+- `internal/tui/drawpad` — Bubble Tea drawing component (canvas + toolbar + 256-colour picker). Hosts forward key/mouse messages and must enable mouse reporting (`tea.WithMouseCellMotion()`).
+- `cmd/picdraw` — Runs the drawpad locally on its own: `go run ./cmd/picdraw`.
+
+## Drawing controls
+
+In chat, `Ctrl+D` swaps the text input for the drawpad; `Enter` sends the drawing (cropped to what you drew) and `Esc` returns to chat. A sent drawing can be brought back with `u`.
+
+| Input | Action |
+|---|---|
+| Left drag / right drag | Draw / erase |
+| `f` `l` `d` `b` | Brush: fine braille ⣿, line `_/\|`, dots `.:`, block █ |
+| `t` then any character | Stamp brush with that character |
+| `i` then click | Type text on the canvas (Enter: next line, Backspace, arrows; Esc: stop) |
+| `1`–`8` / `⇧1`–`⇧8` | Bright / dim terminal colours |
+| `p`, Tab / Shift-Tab | 256-colour picker, step through colours |
+| `e`, `[` `]`, `u`, `c` | Eraser, brush size, undo, clear |
 
 ## TODOs
 

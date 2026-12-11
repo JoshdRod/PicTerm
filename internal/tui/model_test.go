@@ -6,6 +6,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/JoshdRod/PicTerm/internal/config"
 	"github.com/JoshdRod/PicTerm/internal/hub"
@@ -90,5 +91,69 @@ func TestModelSubmitAndReceiveEvents(t *testing.T) {
 	}
 	if _, ok := quitCmd().(tea.QuitMsg); !ok {
 		t.Fatalf("expected tea.QuitMsg, got %T", quitCmd())
+	}
+}
+
+func TestModelDrawAndSendCanvas(t *testing.T) {
+	room := hub.New(config.Default(), nil)
+	defer room.Close()
+
+	alice, _, err := room.Join("alice")
+	if err != nil {
+		t.Fatalf("join alice: %v", err)
+	}
+	bob, users, err := room.Join("bob")
+	if err != nil {
+		t.Fatalf("join bob: %v", err)
+	}
+	<-alice.Events // bob's join
+
+	m := New(Params{Client: alice, Publisher: room, InitialUsers: users, Width: 80, Height: 24})
+	peer := New(Params{Client: bob, Publisher: room, InitialUsers: users, Width: 80, Height: 24})
+
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlD})
+	if !m.drawing || !strings.Contains(m.View(), "send drawing") {
+		t.Fatalf("expected drawpad after Ctrl+D:\n%s", m.View())
+	}
+
+	// Block brush, then drag across the pad's first canvas row: screen row 11
+	// (24 rows - 12-row pad - 2 pane borders + 1 for the top border).
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("b")})
+	m.Update(tea.MouseMsg{X: 4, Y: 11, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	m.Update(tea.MouseMsg{X: 8, Y: 11, Button: tea.MouseButtonLeft, Action: tea.MouseActionMotion})
+	m.Update(tea.MouseMsg{X: 8, Y: 11, Button: tea.MouseButtonLeft, Action: tea.MouseActionRelease})
+	if got := m.pad.Canvas.Text(); got != "  █████" {
+		t.Fatalf("unexpected pad contents %q", got)
+	}
+	// The stroke must render exactly under the pointer.
+	rows := strings.Split(m.View(), "\n")
+	if len(rows) != 24 || !strings.HasPrefix(ansi.Strip(rows[11]), "│ "+"  █████") {
+		t.Fatalf("stroke not under pointer (%d rows), row 11 = %q", len(rows), ansi.Strip(rows[11]))
+	}
+
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.statusErr != "" {
+		t.Fatalf("send failed: %s", m.statusErr)
+	}
+	if m.pad.Canvas.Text() != "" {
+		t.Fatal("expected pad cleared after send")
+	}
+
+	select {
+	case ev := <-bob.Events:
+		if ev.Message == nil || ev.Message.Canvas == nil || ev.Message.Canvas.Width != 5 {
+			t.Fatalf("expected cropped 5-wide canvas, got %+v", ev.Message)
+		}
+		peer.Update(hubEventMsg(ev))
+	case <-time.After(time.Second):
+		t.Fatal("expected canvas broadcast after Enter")
+	}
+	if view := peer.View(); !strings.Contains(view, "█████") || strings.Contains(view, "[canvas") {
+		t.Fatalf("expected drawing rendered in peer feed:\n%s", view)
+	}
+
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.drawing {
+		t.Fatal("expected Esc to return to text input")
 	}
 }
