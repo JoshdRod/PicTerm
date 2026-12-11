@@ -9,12 +9,9 @@ import (
 	"os/signal"
 	"syscall"
 
-	tea "github.com/charmbracelet/bubbletea"
-
 	"github.com/JoshdRod/PicTerm/internal/config"
 	"github.com/JoshdRod/PicTerm/internal/hub"
 	"github.com/JoshdRod/PicTerm/internal/server"
-	"github.com/JoshdRod/PicTerm/internal/tui"
 )
 
 func main() {
@@ -57,23 +54,9 @@ func run(cfg config.Config) error {
 		Level: cfg.LogLevel,
 	}))
 
-	roomHub := hub.New(cfg, func(name string) {
-		logger.Warn("evicted slow client", "handle", name)
-	})
+	roomHub := hub.New(cfg, logger)
 
-	modelFactory := func(p server.SessionParams) tea.Model {
-		return tui.New(tui.Params{
-			Client:        p.Client,
-			Publisher:     roomHub,
-			InitialUsers:  p.InitialUsers,
-			Renderer:      p.Renderer,
-			Width:         p.Width,
-			Height:        p.Height,
-			MaxTextLength: p.MaxTextLength,
-		})
-	}
-
-	srv, err := server.New(cfg, roomHub, logger, modelFactory)
+	srv, err := server.New(cfg, roomHub, logger)
 	if err != nil {
 		return err
 	}

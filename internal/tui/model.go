@@ -14,11 +14,7 @@ import (
 	"github.com/JoshdRod/PicTerm/internal/hub"
 )
 
-const (
-	maxLocalFeedEntries = 200
-	sidebarWidth        = 22
-	minSplitWidth       = 56
-)
+const maxLocalFeedEntries = 200
 
 // Publisher submits a client payload to the shared in-memory Hub.
 type Publisher interface {
@@ -47,19 +43,14 @@ type feedEntry struct {
 }
 
 type styles struct {
-	header      lipgloss.Style
-	headerBadge lipgloss.Style
-	border      lipgloss.Style
-	timestamp   lipgloss.Style
-	system      lipgloss.Style
-	selfAuthor  lipgloss.Style
-	peerAuthor  lipgloss.Style
-	sidebarHead lipgloss.Style
-	selfUser    lipgloss.Style
-	peerUser    lipgloss.Style
-	statusErr   lipgloss.Style
-	inputBox    lipgloss.Style
-	muted       lipgloss.Style
+	header     lipgloss.Style
+	border     lipgloss.Style
+	timestamp  lipgloss.Style
+	system     lipgloss.Style
+	selfAuthor lipgloss.Style
+	peerAuthor lipgloss.Style
+	statusErr  lipgloss.Style
+	inputBox   lipgloss.Style
 }
 
 func newStyles(r *lipgloss.Renderer) styles {
@@ -67,19 +58,14 @@ func newStyles(r *lipgloss.Renderer) styles {
 		r = lipgloss.DefaultRenderer()
 	}
 	return styles{
-		header:      r.NewStyle().Bold(true).Foreground(lipgloss.Color("15")).Background(lipgloss.Color("62")).Padding(0, 1),
-		headerBadge: r.NewStyle().Foreground(lipgloss.Color("229")).Background(lipgloss.Color("62")),
-		border:      r.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("63")),
-		timestamp:   r.NewStyle().Foreground(lipgloss.Color("241")),
-		system:      r.NewStyle().Foreground(lipgloss.Color("244")).Italic(true),
-		selfAuthor:  r.NewStyle().Bold(true).Foreground(lipgloss.Color("86")),
-		peerAuthor:  r.NewStyle().Bold(true).Foreground(lipgloss.Color("212")),
-		sidebarHead: r.NewStyle().Bold(true).Foreground(lipgloss.Color("111")).Underline(true),
-		selfUser:    r.NewStyle().Bold(true).Foreground(lipgloss.Color("86")),
-		peerUser:    r.NewStyle().Foreground(lipgloss.Color("252")),
-		statusErr:   r.NewStyle().Foreground(lipgloss.Color("203")).Bold(true),
-		inputBox:    r.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("62")).Padding(0, 1),
-		muted:       r.NewStyle().Foreground(lipgloss.Color("242")),
+		header:     r.NewStyle().Bold(true).Foreground(lipgloss.Color("15")).Background(lipgloss.Color("62")).Padding(0, 1),
+		border:     r.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("63")),
+		timestamp:  r.NewStyle().Foreground(lipgloss.Color("241")),
+		system:     r.NewStyle().Foreground(lipgloss.Color("244")).Italic(true),
+		selfAuthor: r.NewStyle().Bold(true).Foreground(lipgloss.Color("86")),
+		peerAuthor: r.NewStyle().Bold(true).Foreground(lipgloss.Color("212")),
+		statusErr:  r.NewStyle().Foreground(lipgloss.Color("203")).Bold(true),
+		inputBox:   r.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("62")).Padding(0, 1),
 	}
 }
 
@@ -253,7 +239,7 @@ func (m *Model) resizeInput() {
 	m.input.Width = w
 }
 
-// View renders the header, live message feed, online users list, and text input bar.
+// View renders the header, full-width chat feed, and text input bar.
 func (m *Model) View() string {
 	width := m.width
 	if width < 20 {
@@ -285,34 +271,13 @@ func (m *Model) View() string {
 		bodyHeight = 3
 	}
 	innerHeight := max(1, bodyHeight-2)
+	feedInnerWidth := max(10, width-4)
 
-	var body string
-	if width >= minSplitWidth {
-		feedOuterWidth := width - sidebarWidth
-		feedInnerWidth := max(10, feedOuterWidth-4)
-		sideInnerWidth := max(8, sidebarWidth-4)
-
-		feedPane := m.styles.border.
-			Width(feedOuterWidth-2).
-			Height(innerHeight).
-			Padding(0, 1).
-			Render(m.renderFeed(feedInnerWidth, innerHeight))
-
-		sidePane := m.styles.border.
-			Width(sidebarWidth-2).
-			Height(innerHeight).
-			Padding(0, 1).
-			Render(m.renderUsers(sideInnerWidth, innerHeight))
-
-		body = lipgloss.JoinHorizontal(lipgloss.Top, feedPane, sidePane)
-	} else {
-		feedInnerWidth := max(10, width-4)
-		body = m.styles.border.
-			Width(width-2).
-			Height(innerHeight).
-			Padding(0, 1).
-			Render(m.renderFeed(feedInnerWidth, innerHeight))
-	}
+	body := m.styles.border.
+		Width(width-2).
+		Height(innerHeight).
+		Padding(0, 1).
+		Render(m.renderFeed(feedInnerWidth, innerHeight))
 
 	parts := []string{header, body}
 	if statusLine != "" {
@@ -344,29 +309,6 @@ func (m *Model) renderFeed(maxWidth, maxLines int) string {
 		prefixLen := 11 + len([]rune(e.author)) + 2
 		text := truncateRunes(e.text, max(1, maxWidth-prefixLen))
 		lines = append(lines, fmt.Sprintf("%s %s: %s", ts, authorStyle.Render(e.author), text))
-	}
-	return strings.Join(lines, "\n")
-}
-
-func (m *Model) renderUsers(maxWidth, maxLines int) string {
-	lines := make([]string, 0, maxLines)
-	lines = append(lines, m.styles.sidebarHead.Render(fmt.Sprintf("Online (%d)", len(m.users))))
-
-	maxUsers := maxLines - 1
-	for i, name := range m.users {
-		if i >= maxUsers {
-			if maxUsers > 0 && len(lines) > 1 {
-				lines[len(lines)-1] = m.styles.muted.Render(fmt.Sprintf("+%d more", len(m.users)-i+1))
-			}
-			break
-		}
-		label := name
-		style := m.styles.peerUser
-		if name == m.client.Name {
-			label = name + " (you)"
-			style = m.styles.selfUser
-		}
-		lines = append(lines, style.Render(truncateRunes(label, maxWidth)))
 	}
 	return strings.Join(lines, "\n")
 }

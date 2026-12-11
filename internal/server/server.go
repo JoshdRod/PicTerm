@@ -14,13 +14,13 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/ssh"
 	"github.com/charmbracelet/wish"
 	wishbt "github.com/charmbracelet/wish/bubbletea"
 
 	"github.com/JoshdRod/PicTerm/internal/config"
 	"github.com/JoshdRod/PicTerm/internal/hub"
+	"github.com/JoshdRod/PicTerm/internal/tui"
 )
 
 var (
@@ -30,29 +30,14 @@ var (
 	ErrMaxConnsPerIP = errors.New("too many concurrent connections from your IP")
 )
 
-// SessionParams supplies everything a per-session Bubble Tea model needs
-// without exposing SSH transport details to the TUI layer.
-type SessionParams struct {
-	Client        *hub.Client
-	InitialUsers  []string
-	Renderer      *lipgloss.Renderer
-	Width         int
-	Height        int
-	MaxTextLength int
-}
-
-// ModelFactory constructs the Bubble Tea model for a newly connected SSH session.
-type ModelFactory func(params SessionParams) tea.Model
-
 // Server embeds an SSH-2 server and bridges each interactive SSH session into
 // the shared in-memory Hub with zero IPC.
 type Server struct {
-	cfg          config.Config
-	hub          *hub.Hub
-	logger       *slog.Logger
-	modelFactory ModelFactory
-	sshServer    *ssh.Server
-	sessionsWg   sync.WaitGroup
+	cfg        config.Config
+	hub        *hub.Hub
+	logger     *slog.Logger
+	sshServer  *ssh.Server
+	sessionsWg sync.WaitGroup
 
 	// Global and per-IP concurrent session tracking.
 	connMu    sync.Mutex
@@ -61,12 +46,9 @@ type Server struct {
 }
 
 // New creates and configures an embedded SSH Server.
-func New(cfg config.Config, h *hub.Hub, logger *slog.Logger, factory ModelFactory) (*Server, error) {
+func New(cfg config.Config, h *hub.Hub, logger *slog.Logger) (*Server, error) {
 	if h == nil {
 		return nil, errors.New("hub cannot be nil")
-	}
-	if factory == nil {
-		return nil, errors.New("model factory cannot be nil")
 	}
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -82,11 +64,10 @@ func New(cfg config.Config, h *hub.Hub, logger *slog.Logger, factory ModelFactor
 	}
 
 	s := &Server{
-		cfg:          cfg,
-		hub:          h,
-		logger:       logger,
-		modelFactory: factory,
-		connPerIP:    make(map[string]int),
+		cfg:       cfg,
+		hub:       h,
+		logger:    logger,
+		connPerIP: make(map[string]int),
 	}
 
 	opts := []ssh.Option{
@@ -226,13 +207,12 @@ func (s *Server) handleSession(sess ssh.Session) {
 	}()
 
 	// 1. Enforce global and per-IP concurrent session caps.
-	release, err := s.acquireConn(remote)
-	if err != nil {
+	if err := s.acquireConn(remote); err != nil {
 		s.logger.Warn("ssh session rejected", "remote", remote, "user", sess.User(), "reason", err.Error())
 		wish.Fatalln(sess, "Connection rejected:", err.Error())
 		return
 	}
-	defer release()
+	defer s.releaseConn(remote)
 
 	// 2. Require an interactive terminal (reject non-PTY exec like `ssh host ls`).
 	if !hasPty {
@@ -264,8 +244,9 @@ func (s *Server) handleSession(sess ssh.Session) {
 		height = 24
 	}
 
-	model := s.modelFactory(SessionParams{
+	model := tui.New(tui.Params{
 		Client:        client,
+		Publisher:     s.hub,
 		InitialUsers:  users,
 		Renderer:      wishbt.MakeRenderer(sess),
 		Width:         width,
@@ -296,36 +277,42 @@ func (s *Server) handleSession(sess ssh.Session) {
 	program.Kill()
 }
 
-func (s *Server) acquireConn(remoteAddr string) (func(), error) {
-	ip, _, err := net.SplitHostPort(remoteAddr)
-	if err != nil {
-		ip = remoteAddr
-	}
+func (s *Server) acquireConn(remoteAddr string) error {
+	ip := extractIP(remoteAddr)
 
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
 
 	if s.cfg.MaxConnections > 0 && s.connTotal >= s.cfg.MaxConnections {
-		return nil, ErrMaxConnections
+		return ErrMaxConnections
 	}
 	if s.cfg.MaxConnsPerIP > 0 && s.connPerIP[ip] >= s.cfg.MaxConnsPerIP {
-		return nil, ErrMaxConnsPerIP
+		return ErrMaxConnsPerIP
 	}
 
 	s.connTotal++
 	s.connPerIP[ip]++
+	return nil
+}
 
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			s.connMu.Lock()
-			defer s.connMu.Unlock()
-			s.connTotal--
-			if s.connPerIP[ip] <= 1 {
-				delete(s.connPerIP, ip)
-			} else {
-				s.connPerIP[ip]--
-			}
-		})
-	}, nil
+func (s *Server) releaseConn(remoteAddr string) {
+	ip := extractIP(remoteAddr)
+
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+
+	s.connTotal--
+	if s.connPerIP[ip] <= 1 {
+		delete(s.connPerIP, ip)
+	} else {
+		s.connPerIP[ip]--
+	}
+}
+
+func extractIP(remoteAddr string) string {
+	ip, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		return remoteAddr
+	}
+	return ip
 }

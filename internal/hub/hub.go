@@ -3,6 +3,8 @@ package hub
 import (
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
@@ -97,7 +99,7 @@ func (c *Client) close() {
 type Hub struct {
 	mu           sync.RWMutex
 	cfg          config.Config
-	onEvict      func(handle string)
+	logger       *slog.Logger
 	clients      map[uint64]*Client
 	names        map[string]uint64
 	nextClientID uint64
@@ -106,7 +108,10 @@ type Hub struct {
 }
 
 // New constructs an in-memory Hub using cfg. Zero-valued fields fall back to config.Default().
-func New(cfg config.Config, onEvict func(handle string)) *Hub {
+func New(cfg config.Config, logger *slog.Logger) *Hub {
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
 	def := config.Default()
 	if cfg.ClientQueueSize <= 0 {
 		cfg.ClientQueueSize = def.ClientQueueSize
@@ -126,7 +131,7 @@ func New(cfg config.Config, onEvict func(handle string)) *Hub {
 
 	return &Hub{
 		cfg:     cfg,
-		onEvict: onEvict,
+		logger:  logger,
 		clients: make(map[uint64]*Client),
 		names:   make(map[string]uint64),
 	}
@@ -180,7 +185,6 @@ func (h *Hub) Join(rawUsername string) (*Client, []string, error) {
 	}
 	h.mu.Unlock()
 
-	h.notifyEvicted(evicted)
 	return client, slices.Clone(users), nil
 }
 
@@ -201,10 +205,9 @@ func (h *Hub) Leave(c *Client) {
 	delete(h.names, c.Name)
 	c.close()
 
-	var evicted []*Client
 	if !h.closed {
 		now := time.Now()
-		evicted = h.broadcastLocked(Event{
+		evicted := h.broadcastLocked(Event{
 			Kind:      EventLeave,
 			Timestamp: now,
 			User:      c.Name,
@@ -213,8 +216,6 @@ func (h *Hub) Leave(c *Client) {
 		h.evictLocked(evicted, now)
 	}
 	h.mu.Unlock()
-
-	h.notifyEvicted(evicted)
 }
 
 // Publish validates a client's payload, checks per-user rate limits, stamps metadata,
@@ -262,7 +263,6 @@ func (h *Hub) Publish(c *Client, raw Payload) (Message, error) {
 	h.evictLocked(evicted, now)
 	h.mu.Unlock()
 
-	h.notifyEvicted(evicted)
 	return msg, nil
 }
 
@@ -341,6 +341,7 @@ func (h *Hub) evictLocked(evicted []*Client, now time.Time) {
 			delete(h.clients, c.ID)
 			delete(h.names, c.Name)
 			c.close()
+			h.logger.Warn("evicted slow client", "handle", c.Name)
 		}
 	}
 	if h.closed {
@@ -355,15 +356,6 @@ func (h *Hub) evictLocked(evicted []*Client, now time.Time) {
 			default:
 			}
 		}
-	}
-}
-
-func (h *Hub) notifyEvicted(evicted []*Client) {
-	if h.onEvict == nil {
-		return
-	}
-	for _, c := range evicted {
-		h.onEvict(c.Name)
 	}
 }
 

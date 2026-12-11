@@ -13,13 +13,11 @@ import (
 	"testing"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
 	gossh "golang.org/x/crypto/ssh"
 
 	"github.com/JoshdRod/PicTerm/internal/config"
 	"github.com/JoshdRod/PicTerm/internal/hub"
 	"github.com/JoshdRod/PicTerm/internal/server"
-	"github.com/JoshdRod/PicTerm/internal/tui"
 )
 
 func startTestServer(t *testing.T, modify func(*config.Config)) (*server.Server, *hub.Hub, string, context.CancelFunc) {
@@ -36,19 +34,8 @@ func startTestServer(t *testing.T, modify func(*config.Config)) (*server.Server,
 
 	room := hub.New(cfg, nil)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	factory := func(p server.SessionParams) tea.Model {
-		return tui.New(tui.Params{
-			Client:        p.Client,
-			Publisher:     room,
-			InitialUsers:  p.InitialUsers,
-			Renderer:      p.Renderer,
-			Width:         p.Width,
-			Height:        p.Height,
-			MaxTextLength: p.MaxTextLength,
-		})
-	}
 
-	srv, err := server.New(cfg, room, logger, factory)
+	srv, err := server.New(cfg, room, logger)
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
@@ -299,18 +286,7 @@ func TestRunReturnsBindErrorSynchronously(t *testing.T) {
 	cfg.HostKeyPath = filepath.Join(t.TempDir(), "ssh", "run_ed25519")
 
 	room := hub.New(cfg, nil)
-	factory := func(p server.SessionParams) tea.Model {
-		return tui.New(tui.Params{
-			Client:       p.Client,
-			Publisher:    room,
-			InitialUsers: p.InitialUsers,
-			Renderer:     p.Renderer,
-			Width:        p.Width,
-			Height:       p.Height,
-		})
-	}
-
-	srv, err := server.New(cfg, room, slog.New(slog.NewTextHandler(io.Discard, nil)), factory)
+	srv, err := server.New(cfg, room, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
