@@ -97,7 +97,7 @@ type Model struct {
 // New constructs a new per-session stub TUI model.
 func New(p Params) *Model {
 	ti := textinput.New()
-	ti.Placeholder = "Type a message and press Enter..."
+	ti.Placeholder = "say something"
 	ti.Prompt = "> "
 	ti.Focus()
 	if p.MaxTextLength > 0 {
@@ -138,7 +138,7 @@ func New(p Params) *Model {
 	m.appendEntry(feedEntry{
 		timestamp: time.Now(),
 		system:    true,
-		text:      fmt.Sprintf("Connected as %s. Live room — messages are not saved.", p.Client.Name),
+		text:      fmt.Sprintf("Connected as %s", p.Client.Name),
 	})
 	m.resizeInput()
 	return m
@@ -251,9 +251,9 @@ func (m *Model) publish(p hub.Payload) (bool, tea.Cmd) {
 	case errors.Is(err, hub.ErrHubClosed), errors.Is(err, hub.ErrNotJoined):
 		return false, tea.Quit
 	case errors.Is(err, hub.ErrRateLimited):
-		m.statusErr = "Slow down — message rate limit reached."
+		m.statusErr = "Slow down, you're rate limited"
 	case errors.Is(err, hub.ErrCanvasTooLarge):
-		m.statusErr = "Drawing is too big to send."
+		m.statusErr = "Drawing too big to send"
 	default:
 		m.statusErr = err.Error()
 	}
@@ -354,7 +354,7 @@ func (m *Model) View() string {
 
 	keys := "Enter: send  Ctrl+D: draw  Esc/Ctrl+C: quit"
 	if m.drawing {
-		keys = "Enter: send drawing  Esc/Ctrl+D: back to chat"
+		keys = "Enter: send drawing  Esc: back"
 	}
 	headerText := fmt.Sprintf(
 		"PicTerm  |  you: %s  |  %d online  |  %s",
