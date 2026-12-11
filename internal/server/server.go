@@ -216,18 +216,18 @@ func (s *Server) handleSession(sess ssh.Session) {
 
 	// 2. Require an interactive terminal (reject non-PTY exec like `ssh host ls`).
 	if !hasPty {
-		wish.Fatalln(sess, "Requires an interactive terminal (PTY).")
+		wish.Fatalln(sess, "Needs an interactive terminal, try ssh -t")
 		return
 	}
 
 	// 3. Join the shared in-memory Hub.
 	client, users, err := s.hub.Join(sess.User())
 	if err != nil {
-		msg := "Unable to join PicTerm right now."
+		msg := "Couldn't join, try again later."
 		if errors.Is(err, hub.ErrRoomFull) {
-			msg = "PicTerm is currently full. Please try again later."
+			msg = "Room's full, try again later."
 		} else if errors.Is(err, hub.ErrHubClosed) {
-			msg = "PicTerm server is shutting down."
+			msg = "Server is shutting down."
 		}
 		s.logger.Warn("ssh session failed to join hub", "remote", remote, "user", sess.User(), "error", err)
 		wish.Fatalln(sess, msg)
