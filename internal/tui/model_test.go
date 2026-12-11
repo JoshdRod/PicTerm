@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -155,5 +156,56 @@ func TestModelDrawAndSendCanvas(t *testing.T) {
 	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	if m.drawing {
 		t.Fatal("expected Esc to return to text input")
+	}
+}
+
+func TestModelScrollFeed(t *testing.T) {
+	room := hub.New(config.Default(), nil)
+	defer room.Close()
+	alice, users, err := room.Join("alice")
+	if err != nil {
+		t.Fatalf("join: %v", err)
+	}
+
+	// 12 rows leaves 6 feed lines; the welcome line plus 20 messages overflow it.
+	m := New(Params{Client: alice, Publisher: room, InitialUsers: users, Width: 60, Height: 12})
+	say := func(text string) {
+		m.Update(hubEventMsg(hub.Event{
+			Kind:    hub.EventMessage,
+			Message: &hub.Message{Author: "bob", Timestamp: time.Now(), Text: text},
+		}))
+	}
+	for i := 1; i <= 20; i++ {
+		say(fmt.Sprintf("msg %02d", i))
+	}
+	if view := m.View(); !strings.Contains(view, "msg 20") || strings.Contains(view, "more below") {
+		t.Fatalf("expected to start at the bottom:\n%s", view)
+	}
+
+	m.Update(tea.KeyMsg{Type: tea.KeyPgUp}) // one page = 4 lines
+	view := m.View()
+	if !strings.Contains(view, "msg 16") || strings.Contains(view, "msg 17") || !strings.Contains(view, "more below") {
+		t.Fatalf("expected msg 16 at the bottom after PgUp:\n%s", view)
+	}
+
+	say("msg 21")
+	view = m.View()
+	if !strings.Contains(view, "msg 16") || strings.Contains(view, "msg 17") || !strings.Contains(view, "1 new") {
+		t.Fatalf("expected view to hold still and count the new message:\n%s", view)
+	}
+
+	for range 50 {
+		m.Update(tea.MouseMsg{Button: tea.MouseButtonWheelUp, Action: tea.MouseActionPress})
+	}
+	if view := m.View(); !strings.Contains(view, "Connected as alice") {
+		t.Fatalf("expected the top of the feed after scrolling up:\n%s", view)
+	}
+
+	m.Update(tea.MouseMsg{Button: tea.MouseButtonWheelDown, Action: tea.MouseActionPress})
+	m.input.SetValue("hi")
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m.Update(hubEventMsg(<-alice.Events))
+	if view := m.View(); !strings.Contains(view, "alice: hi") || strings.Contains(view, "more below") {
+		t.Fatalf("expected sending to jump back to the bottom:\n%s", view)
 	}
 }

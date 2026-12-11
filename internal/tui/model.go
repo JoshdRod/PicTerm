@@ -90,6 +90,8 @@ type Model struct {
 	width     int
 	height    int
 	statusErr string
+	scroll    int // feed lines scrolled up from the bottom
+	unseen    int // messages that arrived while scrolled up
 
 	maxCanvasHeight int
 }
@@ -162,6 +164,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.MouseMsg:
+		switch msg.Button {
+		case tea.MouseButtonWheelUp:
+			m.scrollFeed(3)
+			return m, nil
+		case tea.MouseButtonWheelDown:
+			m.scrollFeed(-3)
+			return m, nil
+		}
 		if m.drawing {
 			msg.X -= 2 // pane border + padding
 			msg.Y -= m.height - m.padHeight() - 1
@@ -185,6 +195,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.drawing {
 			return m.updateDrawing(msg)
+		}
+		if m.handleScrollKey(msg) {
+			return m, nil
 		}
 		switch msg.Type {
 		case tea.KeyEsc:
@@ -216,7 +229,7 @@ func (m *Model) handleSubmit() (tea.Model, tea.Cmd) {
 // updateDrawing routes keys to the drawpad; Enter sends the drawing and Esc
 // returns to the text input when the drawpad doesn't use them itself.
 func (m *Model) updateDrawing(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	if m.pad.Update(msg) {
+	if m.pad.Update(msg) || m.handleScrollKey(msg) {
 		return m, nil
 	}
 	switch msg.Type {
@@ -247,6 +260,7 @@ func (m *Model) publish(p hub.Payload) (bool, tea.Cmd) {
 	switch {
 	case err == nil, errors.Is(err, hub.ErrEmptyPayload):
 		m.statusErr = ""
+		m.scrollFeed(-m.scroll) // jump back down to see what you sent
 		return true, nil
 	case errors.Is(err, hub.ErrHubClosed), errors.Is(err, hub.ErrNotJoined):
 		return false, tea.Quit
@@ -320,6 +334,72 @@ func (m *Model) appendEntry(e feedEntry) {
 	if len(m.feed) > maxLocalFeedEntries {
 		m.feed = m.feed[len(m.feed)-maxLocalFeedEntries:]
 	}
+	if m.scroll > 0 {
+		// Keep the lines being read in place rather than letting them drift up.
+		m.unseen++
+		m.scrollFeed(entryLines(e))
+	}
+}
+
+// handleScrollKey scrolls the feed for PgUp/PgDn and the arrow keys.
+func (m *Model) handleScrollKey(msg tea.KeyMsg) bool {
+	page := max(1, m.feedHeight()-2)
+	switch msg.Type {
+	case tea.KeyPgUp:
+		m.scrollFeed(page)
+	case tea.KeyPgDown:
+		m.scrollFeed(-page)
+	case tea.KeyUp:
+		m.scrollFeed(1)
+	case tea.KeyDown:
+		m.scrollFeed(-1)
+	default:
+		return false
+	}
+	return true
+}
+
+// scrollFeed moves the feed view by delta lines (positive is up, into
+// history), clamped to what there is to see.
+func (m *Model) scrollFeed(delta int) {
+	m.scroll = max(0, min(m.scroll+delta, m.maxScroll(m.feedHeight())))
+	if m.scroll == 0 {
+		m.unseen = 0
+	}
+}
+
+// maxScroll is how far up the feed can scroll when it shows maxLines lines.
+// While scrolled, one line is taken by the "more below" indicator.
+func (m *Model) maxScroll(maxLines int) int {
+	total := 0
+	for _, e := range m.feed {
+		total += entryLines(e)
+	}
+	if total <= maxLines {
+		return 0
+	}
+	return total - (maxLines - 1)
+}
+
+// feedHeight returns how many feed lines View has room for.
+func (m *Model) feedHeight() int {
+	input := 3
+	if m.drawing {
+		input = m.padHeight() + 2
+	}
+	status := 0
+	if m.statusErr != "" {
+		status = 1
+	}
+	return max(1, max(max(m.height, 8)-1-input-status, 3)-2)
+}
+
+// entryLines is how many lines renderEntry produces for e.
+func entryLines(e feedEntry) int {
+	if e.canvas != nil {
+		return 1 + e.canvas.Height()
+	}
+	return 1
 }
 
 func (m *Model) resizeInput() {
@@ -398,12 +478,25 @@ func (m *Model) View() string {
 }
 
 func (m *Model) renderFeed(maxWidth, maxLines int) string {
+	scroll := min(m.scroll, m.maxScroll(maxLines))
+	rows := maxLines
+	if scroll > 0 {
+		rows-- // room for the "more below" indicator
+	}
+
 	var lines []string
-	for i := len(m.feed) - 1; i >= 0 && len(lines) < maxLines; i-- {
+	for i := len(m.feed) - 1; i >= 0 && len(lines) < rows+scroll; i-- {
 		lines = append(m.renderEntry(m.feed[i], maxWidth), lines...)
 	}
-	if len(lines) > maxLines {
-		lines = lines[len(lines)-maxLines:]
+	end := max(0, len(lines)-scroll)
+	lines = lines[max(0, end-rows):end]
+
+	if scroll > 0 {
+		more := "↓ more below (pgdn)"
+		if m.unseen > 0 {
+			more = fmt.Sprintf("↓ %d new (pgdn)", m.unseen)
+		}
+		lines = append(lines, m.styles.system.Render(truncateRunes(more, maxWidth)))
 	}
 	return strings.Join(lines, "\n")
 }
