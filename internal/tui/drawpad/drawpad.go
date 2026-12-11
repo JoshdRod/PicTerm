@@ -184,7 +184,7 @@ func (m *Model) handleKey(k tea.KeyMsg) bool {
 		m.startText()
 	case "t":
 		m.askStamp = true
-		m.msg = "press a key to stamp"
+		m.msg = "type a character to stamp…"
 	case "e":
 		c.Eraser = !c.Eraser
 	case "p":
@@ -213,7 +213,7 @@ func (m *Model) Typing() bool { return m.texting }
 func (m *Model) startText() {
 	m.texting = true
 	m.Canvas.StartText(m.clickX, m.clickY)
-	m.msg = "typing, esc to stop"
+	m.msg = "typing: click to move, esc to stop"
 }
 
 func (m *Model) stopText() {
@@ -386,7 +386,7 @@ func (m *Model) drawPicker() {
 			m.buf.set(x, y, ' ', frame)
 		}
 	}
-	m.buf.text(x0+2, y0, fmt.Sprintf(" colour %d ", c.Color), attr{fg: 15, bg: 0, bold: true})
+	m.buf.text(x0+2, y0, fmt.Sprintf(" colour %d — click to pick ", c.Color), attr{fg: 15, bg: 0, bold: true})
 
 	m.swatches = m.swatches[:0]
 	put := func(x, y, w, col int) {
@@ -413,7 +413,7 @@ func (m *Model) drawPicker() {
 	for i := 0; i < 24; i++ {
 		put(ix+i*gw, iy+9, gw, 232+i)
 	}
-	m.buf.text(ix, iy+11, "arrows: step  esc: close", attr{fg: 244, bg: 0})
+	m.buf.text(ix, iy+11, "arrows/tab: step   any other key: close", attr{fg: 244, bg: 0})
 }
 
 // markFor picks a marker colour that stays visible on swatch col.

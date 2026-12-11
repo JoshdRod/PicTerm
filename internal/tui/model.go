@@ -354,7 +354,7 @@ func (m *Model) View() string {
 
 	keys := "Enter: send  Ctrl+D: draw  Esc/Ctrl+C: quit"
 	if m.drawing {
-		keys = "Enter: send drawing  Esc: back"
+		keys = "Enter: send drawing  Esc/Ctrl+D: back to chat"
 	}
 	headerText := fmt.Sprintf(
 		"PicTerm  |  you: %s  |  %d online  |  %s",
