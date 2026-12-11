@@ -104,6 +104,48 @@ func New(cfg config.Config, h *hub.Hub, logger *slog.Logger, factory ModelFactor
 	return s, nil
 }
 
+// Run binds the configured TCP address synchronously (so bind errors return
+// immediately) and serves SSH connections until ctx is canceled, then drains
+// active sessions within the configured ShutdownTimeout.
+func (s *Server) Run(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return nil
+	}
+	ln, err := net.Listen("tcp", s.cfg.Addr())
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", s.cfg.Addr(), err)
+	}
+	s.logger.Info("picterm ssh server listening", "addr", ln.Addr().String(), "host_key", s.cfg.HostKeyPath)
+	return s.ServeContext(ctx, ln)
+}
+
+// ServeContext serves SSH connections on ln until ctx is canceled or Serve fails,
+// then gracefully drains active sessions before returning.
+func (s *Server) ServeContext(ctx context.Context, ln net.Listener) error {
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- s.Serve(ln)
+	}()
+
+	select {
+	case err := <-serveErr:
+		return err
+	case <-ctx.Done():
+		s.logger.Info("shutdown requested, draining sessions", "timeout", s.cfg.ShutdownTimeout)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), s.cfg.ShutdownTimeout)
+		defer cancel()
+
+		if err := s.Shutdown(shutdownCtx); err != nil {
+			s.logger.Warn("graceful shutdown timed out; forced close", "error", err)
+		}
+		err := <-serveErr
+		if err == nil {
+			s.logger.Info("picterm stopped cleanly")
+		}
+		return err
+	}
+}
+
 // ListenAndServe binds the configured TCP address and serves SSH connections until shutdown.
 func (s *Server) ListenAndServe() error {
 	ln, err := net.Listen("tcp", s.cfg.Addr())

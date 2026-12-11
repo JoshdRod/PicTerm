@@ -349,3 +349,63 @@ func TestEndToEndGracefulShutdownDrainsSessions(t *testing.T) {
 		}
 	}
 }
+
+func TestRunBindErrorAndServeContextCancel(t *testing.T) {
+	// Occupy a local TCP port to confirm Run surfaces bind errors synchronously.
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen occupied: %v", err)
+	}
+	defer occupied.Close()
+
+	cfg := config.Default()
+	cfg.Host = "127.0.0.1"
+	cfg.Port = occupied.Addr().(*net.TCPAddr).Port
+	cfg.HostKeyPath = filepath.Join(t.TempDir(), "ssh", "run_ed25519")
+	cfg.ShutdownTimeout = 2 * time.Second
+
+	room := hub.New(hub.Options{})
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	factory := func(p server.SessionParams) tea.Model {
+		return tui.New(tui.Params{
+			Client:       p.Client,
+			Publisher:    room,
+			InitialUsers: p.InitialUsers,
+			Renderer:     p.Renderer,
+			Width:        p.Width,
+			Height:       p.Height,
+		})
+	}
+
+	srv, err := server.New(cfg, room, logger, factory)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	if err := srv.Run(context.Background()); err == nil {
+		t.Fatal("expected bind error from Run on occupied port")
+	}
+
+	// Verify ServeContext exits cleanly when context is canceled with an active SSH client.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen free: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.ServeContext(ctx, ln)
+	}()
+
+	client := dialInteractiveSSH(t, ln.Addr().String(), "ctxuser")
+	client.waitForOutput(t, "Connected as ctxuser", 3*time.Second)
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ServeContext returned unexpected error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for ServeContext to shut down")
+	}
+}

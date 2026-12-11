@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -19,28 +18,43 @@ import (
 )
 
 func main() {
-	if err := run(os.Args[1:], os.Getenv); err != nil {
+	cfg := config.Default()
+
+	flag.StringVar(&cfg.Host, "host", cfg.Host, "Host/IP address to listen on")
+	flag.IntVar(&cfg.Port, "port", cfg.Port, "TCP port to listen on (0-65535)")
+	flag.StringVar(&cfg.HostKeyPath, "host-key", cfg.HostKeyPath, "Path to SSH ed25519 host private key; auto-generated if missing")
+	flag.IntVar(&cfg.MaxConnections, "max-conns", cfg.MaxConnections, "Maximum total concurrent SSH sessions")
+	flag.IntVar(&cfg.MaxConnsPerIP, "max-conns-per-ip", cfg.MaxConnsPerIP, "Maximum concurrent SSH sessions per IP")
+	flag.DurationVar(&cfg.IdleTimeout, "idle-timeout", cfg.IdleTimeout, "Disconnect idle SSH sessions after this duration (0 disables)")
+	flag.DurationVar(&cfg.ShutdownTimeout, "shutdown-timeout", cfg.ShutdownTimeout, "Graceful shutdown timeout")
+	flag.Float64Var(&cfg.RateLimitPerSec, "rate-limit", cfg.RateLimitPerSec, "Sustained messages per second per user (0 disables)")
+	flag.IntVar(&cfg.RateLimitBurst, "rate-burst", cfg.RateLimitBurst, "Burst messages allowed per user")
+	flag.IntVar(&cfg.MaxTextLength, "max-text-len", cfg.MaxTextLength, "Maximum runes per text message")
+	flag.IntVar(&cfg.MaxCanvasWidth, "max-canvas-width", cfg.MaxCanvasWidth, "Maximum canvas width")
+	flag.IntVar(&cfg.MaxCanvasHeight, "max-canvas-height", cfg.MaxCanvasHeight, "Maximum canvas height")
+	flag.IntVar(&cfg.MaxCanvasBytes, "max-canvas-bytes", cfg.MaxCanvasBytes, "Maximum canvas payload size in bytes")
+	flag.IntVar(&cfg.ClientQueueSize, "client-queue-size", cfg.ClientQueueSize, "Buffered outbound event queue size per client")
+	flag.TextVar(&cfg.LogLevel, "log-level", cfg.LogLevel, "Log level: debug, info, warn, error")
+	flag.Parse()
+
+	if flag.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "picterm: unexpected positional arguments: %v\n", flag.Args())
+		os.Exit(1)
+	}
+	if err := cfg.Validate(); err != nil {
+		fmt.Fprintf(os.Stderr, "picterm: invalid config: %v\n", err)
+		os.Exit(1)
+	}
+
+	if err := run(cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "picterm: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run(args []string, getenv func(string) string) error {
-	cfg, err := config.Load(args, getenv)
-	if err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprint(os.Stderr, "Usage: picterm [flags]\n\nFlags:\n"+config.UsageText())
-			return nil
-		}
-		return err
-	}
-
-	logLevel, err := cfg.ParseLogLevel()
-	if err != nil {
-		return err
-	}
+func run(cfg config.Config) error {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
-		Level: logLevel,
+		Level: cfg.LogLevel,
 	}))
 
 	roomHub := hub.New(hub.Options{
@@ -79,27 +93,5 @@ func run(args []string, getenv func(string) string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- srv.ListenAndServe()
-	}()
-
-	select {
-	case err := <-errCh:
-		return err
-	case <-ctx.Done():
-		logger.Info("shutdown signal received, draining sessions", "timeout", cfg.ShutdownTimeout)
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
-		defer cancel()
-
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			logger.Warn("graceful shutdown timed out; forced close", "error", err)
-		}
-		// Wait for ListenAndServe goroutine to return.
-		if err := <-errCh; err != nil {
-			return err
-		}
-		logger.Info("picterm stopped cleanly")
-		return nil
-	}
+	return srv.Run(ctx)
 }
