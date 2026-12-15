@@ -2,6 +2,10 @@
 
 Pictochat in the Terminal — a single-binary, zero-IPC Go server embedding an SSH-2 server (`wish`) and per-session `bubbletea` clients sharing an in-memory room hub.
 
+## Demo
+
+https://github.com/user-attachments/assets/a67dcc06-192f-40b3-b42e-771957df3b4b
+
 ## Quick Start
 
 Build and run the single binary:
