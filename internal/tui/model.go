@@ -353,9 +353,17 @@ func (m *Model) handleScrollKey(msg tea.KeyMsg) bool {
 		m.scrollFeed(1)
 	case tea.KeyDown:
 		m.scrollFeed(-1)
+	case tea.KeyRunes:
+		switch string(msg.Runes) {
+		case "k":
+			m.scrollFeed(1)
+		case "j":
+			m.scrollFeed(-1)
+		}
 	default:
 		return false
 	}
+
 	return true
 }
 
