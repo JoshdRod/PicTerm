@@ -383,15 +383,20 @@ func (m *Model) maxScroll(maxLines int) int {
 
 // feedHeight returns how many feed lines View has room for.
 func (m *Model) feedHeight() int {
-	input := 3
+	maxFeedHeight := m.height - 3 // height - top line + padding
+
+	// Remove height of new message
 	if m.drawing {
-		input = m.padHeight() + 2
+		maxFeedHeight -= m.padHeight() + 2
+	} else {
+		maxFeedHeight -= 3 // message + padding
 	}
-	status := 0
+
+	// If exists, remove height of status message
 	if m.statusErr != "" {
-		status = 1
+		maxFeedHeight -= 1
 	}
-	return max(1, max(max(m.height, 8)-1-input-status, 3)-2)
+	return max(1, maxFeedHeight)
 }
 
 // entryLines is how many lines renderEntry produces for e.
